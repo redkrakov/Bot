@@ -1,0 +1,207 @@
+/*
+WhatsApp group admin bot (single-file repository)
+- Uses: @whiskeysockets/baileys (Baileys WebSocket API)
+- Displays QR in terminal (works on Termux)
+- Commands (prefix `/`) that require the bot to be admin in the group:
+  /kick @user     - removes the mentioned user (admin-only command)
+  /ban @user      - same as /kick
+  /mentionall     - mentions everyone in the group
+  /close          - restrict sending to admins only (group closed)
+  /open           - allow everyone to send messages (group open)
+
+How to use (quick):
+1) Install Node.js (v18+) in Termux
+2) Create project folder and put this file as `index.js`
+3) Create a package.json with: { "type": "module", "dependencies": { "@whiskeysockets/baileys": "^8.0.0", "qrcode-terminal": "^0.12.0" } }
+   or simply run: npm init -y && npm i @whiskeysockets/baileys qrcode-terminal
+4) Run: node index.js
+5) A QR code will appear in your Termux terminal — scan with WhatsApp to pair this client.
+
+NOTE: The bot and the user who sends admin commands must be group admins for remove/close/open to work.
+Be aware of WhatsApp's Terms of Service. This uses an unofficial library that talks to WhatsApp Web endpoints.
+
+--- Begin code ---
+
+import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, useMultiFileAuthState } from '@whiskeysockets/baileys'
+import pino from 'pino'
+import qrcode from 'qrcode-terminal'
+import { Boom } from '@hapi/boom'
+
+const PREFIX = '/'
+
+async function startBot() {
+  const logger = pino({ level: 'silent' })
+
+  // get latest WA Web version
+  const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 2314, 6], isLatest: false }))
+
+  // persistence files will be stored under ./auth_info
+  const { state, saveCreds } = await useMultiFileAuthState('./auth_info')
+
+  const sock = makeWASocket({
+    version,
+    logger,
+    printQRInTerminal: false, // we'll handle QR with qrcode-terminal
+    auth: state,
+  })
+
+  // show QR with qrcode-terminal when provided
+  sock.ev.on('connection.update', (update) => {
+    // update has connection, lastDisconnect, qr, etc
+    if (update.qr) {
+      console.log('\n=== SCAN THIS QR WITH WHATSAPP (open WhatsApp > Settings > Linked Devices) ===\n')
+      qrcode.generate(update.qr, { small: true })
+    }
+
+    if (update.connection === 'close') {
+      const shouldReconnect = (update.lastDisconnect && update.lastDisconnect.error && (update.lastDisconnect.error as any).output && (update.lastDisconnect.error as any).output.statusCode !== DisconnectReason.loggedOut)
+      console.log('connection closed, reconnecting?', shouldReconnect)
+      // if logged out, stop
+      if ((update.lastDisconnect && (update.lastDisconnect.error as any)?.output?.statusCode === DisconnectReason.loggedOut) || (update.lastDisconnect && (update.lastDisconnect.error as any)?.output?.statusCode === 401)) {
+        console.log('Logged out — delete auth_info folder and re-scan QR if needed.')
+      }
+    }
+
+    if (update.connection === 'open') console.log('Connected')
+  })
+
+  // persist credentials on update
+  sock.ev.on('creds.update', saveCreds)
+
+  // utility: normalize jid
+  const normalizeJid = (jid) => jid && jid.includes('@') ? jid : jid + '@s.whatsapp.net'
+
+  // helper to check admin status of a given user in a group
+  async function isAdmin(groupId, userJid) {
+    try {
+      const metadata = await sock.groupMetadata(groupId)
+      const participant = metadata.participants.find(p => p.id === userJid)
+      return !!(participant && (participant.admin || participant.isAdmin || participant.isSuperAdmin || participant.admin === 'admin' ))
+    } catch (e) {
+      return false
+    }
+  }
+
+  // helper to check bot admin
+  async function isBotAdmin(groupId) {
+    const botId = sock.user?.id || (sock.user && `${sock.user.id.split(':')[0]}@s.whatsapp.net`)
+    return isAdmin(groupId, botId)
+  }
+
+  // handle incoming messages
+  sock.ev.on('messages.upsert', async (m) => {
+    try {
+      const msg = m.messages[0]
+      if (!msg.message || msg.key?.fromMe) return
+      const messageType = Object.keys(msg.message)[0]
+      const sender = msg.key.participant || msg.key.remoteJid
+      const from = msg.key.remoteJid
+
+      // only handle group chats
+      if (!from || !from.endsWith('@g.us')) return
+
+      // extract text
+      let text = ''
+      if (messageType === 'conversation') text = msg.message.conversation
+      else if (messageType === 'extendedTextMessage') text = msg.message.extendedTextMessage.text
+      else if (messageType === 'buttonsResponseMessage') text = msg.message.buttonsResponseMessage.selectedButtonId
+      else if (messageType === 'listResponseMessage') text = msg.message.listResponseMessage.title
+
+      if (!text || !text.startsWith(PREFIX)) return
+
+      const args = text.slice(PREFIX.length).trim().split(/\s+/)
+      const cmd = args.shift().toLowerCase()
+
+      // ensure bot is admin for admin actions
+      const botIsAdmin = await isBotAdmin(from)
+
+      if (['kick', 'ban'].includes(cmd)) {
+        if (!botIsAdmin) return await sock.sendMessage(from, { text: 'Eu preciso ser administrador para remover membros.' })
+        // get mentioned
+        const mentions = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || []
+        // or if reply -> get participant from contextInfo
+        if (mentions.length === 0 && msg.message?.extendedTextMessage?.contextInfo?.participant) {
+          mentions.push(msg.message.extendedTextMessage.contextInfo.participant)
+        }
+        if (mentions.length === 0) return await sock.sendMessage(from, { text: 'Marque quem você quer remover (use @) ou responda a mensagem da pessoa.' })
+
+        // only allow sender who is admin to run kick/ban
+        const senderIsAdmin = await isAdmin(from, sender)
+        if (!senderIsAdmin) return await sock.sendMessage(from, { text: 'Apenas administradores podem usar esse comando.' })
+
+        for (const target of mentions) {
+          try {
+            await sock.groupParticipantsUpdate(from, [target], 'remove')
+            await sock.sendMessage(from, { text: `Removi: @${target.split('@')[0]}`, mentions: [target] })
+          } catch (err) {
+            console.error('failed to remove', target, err)
+            await sock.sendMessage(from, { text: `Não foi possível remover @${target.split('@')[0]}.` })
+          }
+        }
+        return
+      }
+
+      if (cmd === 'mentionall') {
+        // only admins allowed to mention all
+        const senderIsAdmin = await isAdmin(from, sender)
+        if (!senderIsAdmin) return await sock.sendMessage(from, { text: 'Apenas administradores podem usar /mentionall.' })
+
+        const metadata = await sock.groupMetadata(from)
+        const participants = metadata.participants.map(p => p.id)
+        let message = `@everyone — atenção!\n` // customize
+        // create a simple message and mention everyone using the mentions array
+        await sock.sendMessage(from, { text: message, mentions: participants })
+        return
+      }
+
+      if (cmd === 'close' || cmd === 'open') {
+        // only admins allowed
+        const senderIsAdmin = await isAdmin(from, sender)
+        if (!senderIsAdmin) return await sock.sendMessage(from, { text: 'Apenas administradores podem usar esse comando.' })
+        if (!botIsAdmin) return await sock.sendMessage(from, { text: 'Eu preciso ser administrador para mudar as configurações do grupo.' })
+
+        try {
+          if (cmd === 'close') {
+            // this prevents non-admins from sending messages
+            await sock.groupSettingUpdate(from, 'announcement')
+            await sock.sendMessage(from, { text: 'Grupo fechado — somente administradores podem enviar mensagens agora.' })
+          } else {
+            // open group so everyone can send
+            await sock.groupSettingUpdate(from, 'not_announcement')
+            await sock.sendMessage(from, { text: 'Grupo aberto — todos podem enviar mensagens.' })
+          }
+        } catch (err) {
+          console.error('failed group setting update', err)
+          await sock.sendMessage(from, { text: 'Falha ao atualizar as configurações do grupo.' })
+        }
+        return
+      }
+
+      // unknown command: optionally reply with help
+      if (cmd === 'help') {
+        const help = `Comandos:\n/kick @user - remover membro\n/ban @user - remover membro\n/mentionall - mencionar todos\n/close - fechar grupo (apenas admins enviam)\n/open - abrir grupo (todos enviam)`
+        await sock.sendMessage(from, { text: help })
+      }
+
+    } catch (e) {
+      console.error('messages.upsert error', e)
+    }
+  })
+
+  // graceful shutdown
+  process.on('SIGINT', () => {
+    console.log('SIGINT — saving...')
+    sock.logout().catch(() => {})
+    process.exit(0)
+  })
+}
+
+startBot().catch(err => console.error(err))
+
+/* --- End code ---
+
+Place this file in a GitHub repo (single file) along with a README that contains the Termux-specific install steps.
+
+Examples and official docs (useful references):
+- Baileys connection & QR handling and group APIs: see Baileys docs and examples.
+*/
